@@ -1,0 +1,1282 @@
+From 2aa58af25fbf8413e831b951d98c529d9ed4df8e Mon Sep 17 00:00:00 2001
+From: Peter Byrnes <peterbyrnes1107@gmail.com>
+Date: Mon, 27 Jul 2026 18:55:42 -0400
+Subject: [PATCH 1/2] feat(kanban): cross-profile task dependency schema + REST
+ API
+
+Extend task_links with kind/strength/audit/assignee snapshots and hard-vs-soft
+ready/claim gating. Expose create/query/validate endpoints for dispatcher + UI,
+with unit coverage for migration, soft edges, and cross-profile graphs.
+---
+ hermes_cli/kanban.py                          |  24 +-
+ hermes_cli/kanban_db.py                       | 469 +++++++++++++++++-
+ plugins/kanban/dashboard/plugin_api.py        | 215 +++++++-
+ tests/hermes_cli/test_kanban_db.py            | 163 ++++++
+ tests/plugins/test_kanban_dashboard_plugin.py |  96 ++++
+ tools/kanban_tools.py                         |  45 +-
+ 6 files changed, 974 insertions(+), 38 deletions(-)
+
+diff --git a/hermes_cli/kanban.py b/hermes_cli/kanban.py
+index 2038d1514..98404714d 100644
+--- a/hermes_cli/kanban.py
++++ b/hermes_cli/kanban.py
+@@ -551,6 +551,20 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
+     p_link = sub.add_parser("link", help="Add a parent->child dependency")
+     p_link.add_argument("parent_id")
+     p_link.add_argument("child_id")
++    p_link.add_argument(
++        "--kind", default="blocks",
++        choices=["blocks", "sequence", "related", "informs"],
++        help="Dependency kind (default: blocks). Soft kinds related/informs do not gate ready/claim.",
++    )
++    p_link.add_argument(
++        "--strength", default=None, choices=["hard", "soft"],
++        help="Override strength (default: hard for blocks/sequence, soft otherwise).",
++    )
++    p_link.add_argument("--note", default=None, help="Optional human reason for the edge")
++    p_link.add_argument(
++        "--created-by", default="cli", dest="created_by",
++        help="Actor tag stored on the edge (default: cli)",
++    )
+     p_unlink = sub.add_parser("unlink", help="Remove a parent->child dependency")
+     p_unlink.add_argument("parent_id")
+     p_unlink.add_argument("child_id")
+@@ -1996,7 +2010,15 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
+ 
+ def _cmd_link(args: argparse.Namespace) -> int:
+     with kb.connect_closing() as conn:
+-        kb.link_tasks(conn, args.parent_id, args.child_id)
++        kb.link_tasks(
++            conn,
++            args.parent_id,
++            args.child_id,
++            kind=getattr(args, "kind", None) or "blocks",
++            strength=getattr(args, "strength", None),
++            created_by=getattr(args, "created_by", None) or "cli",
++            note=getattr(args, "note", None),
++        )
+     print(f"Linked {args.parent_id} -> {args.child_id}")
+     return 0
+ 
+diff --git a/hermes_cli/kanban_db.py b/hermes_cli/kanban_db.py
+index a4b3c383d..ae1117390 100644
+--- a/hermes_cli/kanban_db.py
++++ b/hermes_cli/kanban_db.py
+@@ -1224,8 +1224,18 @@ CREATE TABLE IF NOT EXISTS tasks (
+ );
+ 
+ CREATE TABLE IF NOT EXISTS task_links (
+-    parent_id  TEXT NOT NULL,
+-    child_id   TEXT NOT NULL,
++    parent_id       TEXT NOT NULL,
++    child_id        TEXT NOT NULL,
++    -- Cross-profile dep metadata (additive; see _migrate_task_links_deps).
++    -- kind ∈ blocks|sequence|related|informs; strength ∈ hard|soft.
++    -- parent blocks child when strength='hard'. Soft edges are graph-only.
++    kind            TEXT NOT NULL DEFAULT 'blocks',
++    strength        TEXT NOT NULL DEFAULT 'hard',
++    created_at      INTEGER,
++    created_by      TEXT,
++    note            TEXT,
++    parent_assignee TEXT,
++    child_assignee  TEXT,
+     PRIMARY KEY (parent_id, child_id)
+ );
+ 
+@@ -2526,9 +2536,362 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
+             (new, old),
+         )
+ 
++    _migrate_task_links_deps(conn)
++
+     _rebuild_drifted_tables(conn)
+ 
+ 
++
++# ---------------------------------------------------------------------------
++# Cross-profile dependency metadata on task_links
++# ---------------------------------------------------------------------------
++
++VALID_LINK_KINDS = frozenset({"blocks", "sequence", "related", "informs"})
++HARD_LINK_KINDS = frozenset({"blocks", "sequence"})
++VALID_LINK_STRENGTHS = frozenset({"hard", "soft"})
++
++# SQL fragment: join parents that participate in the ready/claim gate.
++# COALESCE keeps legacy rows (pre-migration NULL strength) hard by default.
++_HARD_PARENT_JOIN = (
++    "JOIN task_links l ON l.parent_id = t.id "
++    "WHERE l.child_id = ? "
++    "AND COALESCE(l.strength, 'hard') = 'hard'"
++)
++
++
++def _normalize_link_kind_strength(
++    kind: Optional[str] = None,
++    strength: Optional[str] = None,
++) -> tuple[str, str]:
++    """Validate kind/strength and default strength from kind when omitted."""
++    k = (kind or "blocks").strip().lower()
++    if k not in VALID_LINK_KINDS:
++        raise ValueError(
++            f"invalid dependency kind {kind!r}; expected one of "
++            f"{sorted(VALID_LINK_KINDS)}"
++        )
++    if strength is None or str(strength).strip() == "":
++        s = "hard" if k in HARD_LINK_KINDS else "soft"
++    else:
++        s = str(strength).strip().lower()
++    if s not in VALID_LINK_STRENGTHS:
++        raise ValueError("strength must be 'hard' or 'soft'")
++    # Soft kinds force soft strength; hard kinds may still be soft if asked.
++    if k not in HARD_LINK_KINDS:
++        s = "soft"
++    return k, s
++
++
++def _task_assignees(conn: sqlite3.Connection, *task_ids: str) -> dict[str, Optional[str]]:
++    out: dict[str, Optional[str]] = {t: None for t in task_ids}
++    ids = [t for t in task_ids if t]
++    if not ids:
++        return out
++    q = ",".join("?" * len(ids))
++    for row in conn.execute(
++        f"SELECT id, assignee FROM tasks WHERE id IN ({q})", tuple(ids)
++    ):
++        out[row["id"]] = row["assignee"]
++    return out
++
++
++def _migrate_task_links_deps(conn: sqlite3.Connection) -> None:
++    """Extend task_links with typed/auditable cross-profile dep columns.
++
++    Idempotent. Safe on fresh DBs (columns already present from SCHEMA_SQL)
++    and on legacy boards that only had (parent_id, child_id).
++    """
++    for name, ddl in (
++        ("kind", "kind TEXT NOT NULL DEFAULT 'blocks'"),
++        ("strength", "strength TEXT NOT NULL DEFAULT 'hard'"),
++        ("created_at", "created_at INTEGER"),
++        ("created_by", "created_by TEXT"),
++        ("note", "note TEXT"),
++        ("parent_assignee", "parent_assignee TEXT"),
++        ("child_assignee", "child_assignee TEXT"),
++    ):
++        _add_column_if_missing(conn, "task_links", name, ddl)
++
++    now = int(time.time())
++    conn.execute(
++        """
++        UPDATE task_links
++           SET created_at = COALESCE(
++               created_at,
++               (
++                 SELECT MIN(t.created_at) FROM tasks t
++                 WHERE t.id IN (task_links.parent_id, task_links.child_id)
++               ),
++               ?
++           )
++         WHERE created_at IS NULL
++        """,
++        (now,),
++    )
++    conn.execute(
++        "UPDATE task_links SET kind = 'blocks' WHERE kind IS NULL OR kind = ''"
++    )
++    conn.execute(
++        "UPDATE task_links SET strength = 'hard' "
++        "WHERE strength IS NULL OR strength = ''"
++    )
++    conn.execute(
++        """
++        UPDATE task_links
++           SET parent_assignee = (
++               SELECT assignee FROM tasks WHERE id = task_links.parent_id
++           )
++         WHERE parent_assignee IS NULL
++        """
++    )
++    conn.execute(
++        """
++        UPDATE task_links
++           SET child_assignee = (
++               SELECT assignee FROM tasks WHERE id = task_links.child_id
++           )
++         WHERE child_assignee IS NULL
++        """
++    )
++    conn.execute("CREATE INDEX IF NOT EXISTS idx_links_kind ON task_links(kind)")
++    conn.execute(
++        "CREATE INDEX IF NOT EXISTS idx_links_created ON task_links(created_at)"
++    )
++    conn.execute(
++        """
++        CREATE INDEX IF NOT EXISTS idx_links_cross_profile
++            ON task_links(parent_assignee, child_assignee)
++         WHERE parent_assignee IS NOT NULL
++           AND child_assignee IS NOT NULL
++           AND parent_assignee != child_assignee
++        """
++    )
++    # Read models (views). DROP+CREATE keeps definition current across code upgrades.
++    conn.execute("DROP VIEW IF EXISTS v_task_deps")
++    conn.execute(
++        """
++        CREATE VIEW v_task_deps AS
++        SELECT
++            l.parent_id,
++            l.child_id,
++            COALESCE(l.kind, 'blocks') AS kind,
++            COALESCE(l.strength, 'hard') AS strength,
++            l.created_at,
++            l.created_by,
++            l.note,
++            p.assignee AS parent_assignee_live,
++            c.assignee AS child_assignee_live,
++            COALESCE(l.parent_assignee, p.assignee) AS parent_assignee,
++            COALESCE(l.child_assignee, c.assignee) AS child_assignee,
++            CASE
++              WHEN IFNULL(p.assignee, '') != IFNULL(c.assignee, '')
++              THEN 1 ELSE 0
++            END AS is_cross_profile,
++            p.status AS parent_status,
++            c.status AS child_status,
++            p.title  AS parent_title,
++            c.title  AS child_title
++        FROM task_links l
++        JOIN tasks p ON p.id = l.parent_id
++        JOIN tasks c ON c.id = l.child_id
++        """
++    )
++    conn.execute("DROP VIEW IF EXISTS task_dependencies")
++    conn.execute(
++        """
++        CREATE VIEW task_dependencies AS
++        SELECT
++            child_id  AS job_id,
++            parent_id AS depends_on_job_id,
++            child_assignee AS assignee_profile,
++            CASE
++              WHEN kind IN ('blocks', 'sequence') THEN 'blocks'
++              ELSE kind
++            END AS dependency_type,
++            parent_id AS blocked_by_job_id,
++            created_at,
++            created_by,
++            strength,
++            note,
++            is_cross_profile,
++            parent_assignee,
++            parent_status,
++            child_status
++        FROM v_task_deps
++        """
++    )
++
++
++def refresh_link_assignee_snapshots(
++    conn: sqlite3.Connection, task_id: str,
++) -> None:
++    """Refresh denorm assignee snapshots when a task's assignee changes."""
++    conn.execute(
++        """
++        UPDATE task_links
++           SET parent_assignee = (SELECT assignee FROM tasks WHERE id = ?)
++         WHERE parent_id = ?
++        """,
++        (task_id, task_id),
++    )
++    conn.execute(
++        """
++        UPDATE task_links
++           SET child_assignee = (SELECT assignee FROM tasks WHERE id = ?)
++         WHERE child_id = ?
++        """,
++        (task_id, task_id),
++    )
++
++
++def _insert_task_link(
++    conn: sqlite3.Connection,
++    parent_id: str,
++    child_id: str,
++    *,
++    kind: str = "blocks",
++    strength: Optional[str] = None,
++    created_by: Optional[str] = None,
++    note: Optional[str] = None,
++    now: Optional[int] = None,
++) -> None:
++    """Insert one task_links row with dep metadata. Caller owns transaction."""
++    k, s = _normalize_link_kind_strength(kind, strength)
++    asg = _task_assignees(conn, parent_id, child_id)
++    ts = int(now if now is not None else time.time())
++    conn.execute(
++        """
++        INSERT OR IGNORE INTO task_links (
++            parent_id, child_id, kind, strength,
++            created_at, created_by, note,
++            parent_assignee, child_assignee
++        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
++        """,
++        (
++            parent_id,
++            child_id,
++            k,
++            s,
++            ts,
++            created_by,
++            note,
++            asg.get(parent_id),
++            asg.get(child_id),
++        ),
++    )
++
++
++def list_task_deps(conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
++    """Return parents/children/blocked_by projections for one task."""
++    parents = [
++        dict(r)
++        for r in conn.execute(
++            "SELECT * FROM v_task_deps WHERE child_id = ? ORDER BY parent_id",
++            (task_id,),
++        )
++    ]
++    children = [
++        dict(r)
++        for r in conn.execute(
++            "SELECT * FROM v_task_deps WHERE parent_id = ? ORDER BY child_id",
++            (task_id,),
++        )
++    ]
++    blocked_by = [
++        {
++            "job_id": task_id,
++            "depends_on_job_id": p["parent_id"],
++            "dependency_type": "blocked-by",
++            "assignee_profile": p.get("child_assignee"),
++            "other_profile": p.get("parent_assignee"),
++            "kind": p.get("kind"),
++            "strength": p.get("strength"),
++            "is_cross_profile": p.get("is_cross_profile"),
++            "parent_status": p.get("parent_status"),
++            "created_at": p.get("created_at"),
++            "created_by": p.get("created_by"),
++            "note": p.get("note"),
++        }
++        for p in parents
++    ]
++    return {
++        "task_id": task_id,
++        "parents": parents,
++        "children": children,
++        "blocked_by": blocked_by,
++        "cross_profile_parent_count": sum(
++            1 for p in parents if p.get("is_cross_profile")
++        ),
++        "cross_profile_child_count": sum(
++            1 for c in children if c.get("is_cross_profile")
++        ),
++    }
++
++
++def dependency_graph(
++    conn: sqlite3.Connection,
++    *,
++    cross_profile: bool = False,
++    task_id: Optional[str] = None,
++) -> dict[str, Any]:
++    """Nodes + edges for UI/dispatcher. Optionally restrict to cross-profile."""
++    sql = "SELECT * FROM v_task_deps"
++    clauses: list[str] = []
++    params: list[Any] = []
++    if cross_profile:
++        clauses.append("is_cross_profile = 1")
++    if task_id:
++        clauses.append("(parent_id = ? OR child_id = ?)")
++        params.extend([task_id, task_id])
++    if clauses:
++        sql += " WHERE " + " AND ".join(clauses)
++    sql += " ORDER BY created_at, parent_id, child_id"
++    edges = [dict(r) for r in conn.execute(sql, tuple(params))]
++    node_ids = {e["parent_id"] for e in edges} | {e["child_id"] for e in edges}
++    nodes: list[dict[str, Any]] = []
++    if node_ids:
++        q = ",".join("?" * len(node_ids))
++        nodes = [
++            dict(r)
++            for r in conn.execute(
++                f"SELECT id, title, assignee, status, priority "
++                f"FROM tasks WHERE id IN ({q}) ORDER BY id",
++                tuple(node_ids),
++            )
++        ]
++    return {
++        "nodes": nodes,
++        "edges": edges,
++        "cross_profile_only": bool(cross_profile),
++        "task_id": task_id,
++    }
++
++
++def hard_parent_statuses(conn: sqlite3.Connection, task_id: str) -> list[str]:
++    """Statuses of hard parents that gate ready/claim for ``task_id``."""
++    rows = conn.execute(
++        "SELECT t.status FROM tasks t "
++        "JOIN task_links l ON l.parent_id = t.id "
++        "WHERE l.child_id = ? AND COALESCE(l.strength, 'hard') = 'hard'",
++        (task_id,),
++    ).fetchall()
++    return [r["status"] for r in rows]
++
++
++def has_undone_hard_parents(conn: sqlite3.Connection, task_id: str) -> bool:
++    """True if any hard parent is not done/archived."""
++    row = conn.execute(
++        "SELECT 1 FROM task_links l "
++        "JOIN tasks p ON p.id = l.parent_id "
++        "WHERE l.child_id = ? "
++        "AND COALESCE(l.strength, 'hard') = 'hard' "
++        "AND p.status NOT IN ('done', 'archived') "
++        "LIMIT 1",
++        (task_id,),
++    ).fetchone()
++    return row is not None
++
++
+ # Legacy DBs defined these tables with a ``TEXT PRIMARY KEY`` id (or, for
+ # ``kanban_notify_subs``, a nullable ``TEXT last_event_id``). The current
+ # schema uses ``INTEGER PRIMARY KEY AUTOINCREMENT`` / ``INTEGER NOT NULL
+@@ -3159,9 +3522,10 @@ def create_task(
+                     ),
+                 )
+                 for pid in parents:
+-                    conn.execute(
+-                        "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
+-                        (pid, task_id),
++                    _insert_task_link(
++                        conn, pid, task_id,
++                        kind="blocks", strength="hard",
++                        created_by=created_by, now=now,
+                     )
+                 _append_event(
+                     conn,
+@@ -3346,6 +3710,7 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str])
+             )
+         else:
+             conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id))
++        refresh_link_assignee_snapshots(conn, task_id)
+         _append_event(conn, task_id, "assigned", {"assignee": profile})
+         return True
+ 
+@@ -3399,9 +3764,25 @@ def set_model_override(
+ # Links
+ # ---------------------------------------------------------------------------
+ 
+-def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
++def link_tasks(
++    conn: sqlite3.Connection,
++    parent_id: str,
++    child_id: str,
++    *,
++    kind: str = "blocks",
++    strength: Optional[str] = None,
++    created_by: Optional[str] = None,
++    note: Optional[str] = None,
++) -> None:
++    """Create parent → child dependency edge (parent blocks child when hard).
++
++    Cross-profile edges are first-class: either side may have any assignee.
++    Soft kinds (related/informs, or strength='soft') are stored for UI/graph
++    but do not gate recompute_ready / claim_task.
++    """
+     if parent_id == child_id:
+         raise ValueError("a task cannot depend on itself")
++    k, s = _normalize_link_kind_strength(kind, strength)
+     with write_txn(conn):
+         missing = _find_missing_parents(conn, [parent_id, child_id])
+         if missing:
+@@ -3410,22 +3791,44 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+             raise ValueError(
+                 f"linking {parent_id} -> {child_id} would create a cycle"
+             )
+-        conn.execute(
+-            "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
+-            (parent_id, child_id),
++        asg = _task_assignees(conn, parent_id, child_id)
++        _insert_task_link(
++            conn,
++            parent_id,
++            child_id,
++            kind=k,
++            strength=s,
++            created_by=created_by,
++            note=note,
+         )
+-        # If child was ready but parent is not yet done, demote child to todo.
+-        parent_status = conn.execute(
++        # If child was ready but a HARD parent is not yet done, demote.
++        parent_row = conn.execute(
+             "SELECT status FROM tasks WHERE id = ?", (parent_id,)
+-        ).fetchone()["status"]
+-        if parent_status != "done":
++        ).fetchone()
++        parent_status = parent_row["status"] if parent_row else None
++        if (
++            s == "hard"
++            and parent_status not in ("done", "archived")
++        ):
+             conn.execute(
+                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
+                 (child_id,),
+             )
+         _append_event(
+             conn, child_id, "linked",
+-            {"parent": parent_id, "child": child_id},
++            {
++                "parent": parent_id,
++                "child": child_id,
++                "kind": k,
++                "strength": s,
++                "cross_profile": bool(
++                    (asg.get(parent_id) or "") != (asg.get(child_id) or "")
++                ),
++                "parent_assignee": asg.get(parent_id),
++                "child_assignee": asg.get(child_id),
++                "note": note,
++                "created_by": created_by,
++            },
+         )
+         _inherit_notify_subs(conn, child_id, (parent_id,))
+ 
+@@ -4030,7 +4433,8 @@ def recompute_ready(
+             parents = conn.execute(
+                 "SELECT t.status FROM tasks t "
+                 "JOIN task_links l ON l.parent_id = t.id "
+-                "WHERE l.child_id = ?",
++                "WHERE l.child_id = ? "
++                "AND COALESCE(l.strength, 'hard') = 'hard'",
+                 (task_id,),
+             ).fetchall()
+             if all(p["status"] in ("done", "archived") for p in parents):
+@@ -4097,7 +4501,9 @@ def claim_task(
+         undone = conn.execute(
+             "SELECT 1 FROM task_links l "
+             "JOIN tasks p ON p.id = l.parent_id "
+-            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
++            "WHERE l.child_id = ? "
++            "AND COALESCE(l.strength, 'hard') = 'hard' "
++            "AND p.status NOT IN ('done', 'archived') LIMIT 1",
+             (task_id,),
+         ).fetchone()
+         if undone:
+@@ -5714,7 +6120,8 @@ def promote_task(
+         parents = conn.execute(
+             "SELECT t.id, t.status FROM tasks t "
+             "JOIN task_links l ON l.parent_id = t.id "
+-            "WHERE l.child_id = ?",
++            "WHERE l.child_id = ? "
++            "AND COALESCE(l.strength, 'hard') = 'hard'",
+             (task_id,),
+         ).fetchall()
+         unsatisfied = [
+@@ -5785,7 +6192,9 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+         undone_parents = conn.execute(
+             "SELECT 1 FROM task_links l "
+             "JOIN tasks p ON p.id = l.parent_id "
+-            "WHERE l.child_id = ? AND p.status != 'done' LIMIT 1",
++            "WHERE l.child_id = ? "
++            "AND COALESCE(l.strength, 'hard') = 'hard' "
++            "AND p.status NOT IN ('done', 'archived') LIMIT 1",
+             (task_id,),
+         ).fetchone()
+         new_status = "todo" if undone_parents else "ready"
+@@ -6073,14 +6482,20 @@ def decompose_triage_task(
+             for p_idx in child.get("parents") or []:
+                 parent_id = child_ids[p_idx]
+                 child_id = child_ids[idx]
+-                conn.execute(
+-                    "INSERT OR IGNORE INTO task_links (parent_id, child_id) "
+-                    "VALUES (?, ?)",
+-                    (parent_id, child_id),
++                _insert_task_link(
++                    conn, parent_id, child_id,
++                    kind="blocks", strength="hard",
++                    created_by=(author or "decomposer"), now=now,
+                 )
+                 _append_event(
+                     conn, child_id, "linked",
+-                    {"parent": parent_id, "child": child_id},
++                    {
++                        "parent": parent_id,
++                        "child": child_id,
++                        "kind": "blocks",
++                        "strength": "hard",
++                        "created_by": author or "decomposer",
++                    },
+                 )
+ 
+         # Link the ROOT task as a child of every leaf child — i.e. the
+@@ -6088,10 +6503,10 @@ def decompose_triage_task(
+         # link root under every child. Cycle-free because the root is
+         # only ever a child here, never a parent of children.
+         for cid in child_ids:
+-            conn.execute(
+-                "INSERT OR IGNORE INTO task_links (parent_id, child_id) "
+-                "VALUES (?, ?)",
+-                (cid, task_id),
++            _insert_task_link(
++                conn, cid, task_id,
++                kind="blocks", strength="hard",
++                created_by=(author or "decomposer"), now=now,
+             )
+ 
+         # Flip the root: triage -> todo, set assignee to the orchestrator.
+diff --git a/plugins/kanban/dashboard/plugin_api.py b/plugins/kanban/dashboard/plugin_api.py
+index 51feb4f1c..5c792302a 100644
+--- a/plugins/kanban/dashboard/plugin_api.py
++++ b/plugins/kanban/dashboard/plugin_api.py
+@@ -1002,7 +1002,9 @@ def _parents_blocking_ready(
+     rows = conn.execute(
+         "SELECT t.id, t.title, t.status FROM tasks t "
+         "JOIN task_links l ON l.parent_id = t.id "
+-        "WHERE l.child_id = ? AND t.status != 'done'",
++        "WHERE l.child_id = ? "
++        "AND COALESCE(l.strength, 'hard') = 'hard' "
++        "AND t.status NOT IN ('done', 'archived')",
+         (task_id,),
+     ).fetchall()
+     return [
+@@ -1040,11 +1042,12 @@ def _set_status_direct(
+             parent_statuses = conn.execute(
+                 "SELECT t.status FROM tasks t "
+                 "JOIN task_links l ON l.parent_id = t.id "
+-                "WHERE l.child_id = ?",
++                "WHERE l.child_id = ? "
++                "AND COALESCE(l.strength, 'hard') = 'hard'",
+                 (task_id,),
+             ).fetchall()
+             if parent_statuses and not all(
+-                p["status"] == "done" for p in parent_statuses
++                p["status"] in ("done", "archived") for p in parent_statuses
+             ):
+                 return False
+ 
+@@ -1082,7 +1085,8 @@ def _set_status_direct(
+             # the dependency gate. Demote those children immediately so the
+             # dashboard does not keep advertising stale-ready work.
+             for row in conn.execute(
+-                "SELECT child_id FROM task_links WHERE parent_id = ? ORDER BY child_id",
++                "SELECT child_id FROM task_links WHERE parent_id = ? "
++                "AND COALESCE(strength, 'hard') = 'hard' ORDER BY child_id",
+                 (task_id,),
+             ).fetchall():
+                 child_id = row["child_id"]
+@@ -1146,6 +1150,53 @@ def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query
+ class LinkBody(BaseModel):
+     parent_id: str
+     child_id: str
++    # Typed dependency metadata (cross-profile deps). Defaults preserve
++    # legacy hard blocks behaviour.
++    kind: Optional[str] = "blocks"
++    strength: Optional[str] = None
++    note: Optional[str] = None
++    created_by: Optional[str] = "dashboard"
++
++
++class DepCreateBody(BaseModel):
++    """Task-ask field names → schema mapping.
++
++    job_id = child, depends_on_job_id = parent.
++    dependency_type 'blocked-by' is orientation-only (still stores one edge).
++    """
++    job_id: Optional[str] = None
++    depends_on_job_id: Optional[str] = None
++    parent_id: Optional[str] = None
++    child_id: Optional[str] = None
++    dependency_type: Optional[str] = "blocks"
++    kind: Optional[str] = None
++    strength: Optional[str] = None
++    note: Optional[str] = None
++    assignee_profile: Optional[str] = None  # ignored; live on tasks
++    created_by: Optional[str] = "dashboard"
++
++
++def _resolve_dep_endpoints(payload: DepCreateBody) -> tuple[str, str, str]:
++    parent = payload.parent_id or payload.depends_on_job_id
++    child = payload.child_id or payload.job_id
++    if not parent or not child:
++        raise HTTPException(
++            status_code=400,
++            detail="require parent_id+child_id or depends_on_job_id+job_id",
++        )
++    dep_type = (payload.dependency_type or "blocks").strip().lower()
++    kind = (payload.kind or "").strip().lower() or None
++    if dep_type == "blocked-by":
++        # Orientation only: still parent(blocks)→child storage.
++        parent, child = parent, child
++        if kind is None:
++            kind = "blocks"
++    elif dep_type in ("blocks", "sequence", "related", "informs"):
++        if kind is None:
++            kind = dep_type
++    elif kind is None:
++        kind = "blocks"
++    return parent, child, kind
+ 
+ 
+ @router.post("/links")
+@@ -1153,8 +1204,26 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
+     board = _resolve_board(board)
+     conn = _conn(board=board)
+     try:
+-        kanban_db.link_tasks(conn, payload.parent_id, payload.child_id)
+-        return {"ok": True}
++        kanban_db.link_tasks(
++            conn,
++            payload.parent_id,
++            payload.child_id,
++            kind=payload.kind or "blocks",
++            strength=payload.strength,
++            created_by=payload.created_by or "dashboard",
++            note=payload.note,
++        )
++        edge = kanban_db.list_task_deps(conn, payload.child_id)
++        parent_edges = [
++            p for p in edge["parents"] if p["parent_id"] == payload.parent_id
++        ]
++        return {
++            "ok": True,
++            "edge": parent_edges[0] if parent_edges else {
++                "parent_id": payload.parent_id,
++                "child_id": payload.child_id,
++            },
++        }
+     except ValueError as e:
+         raise HTTPException(status_code=400, detail=str(e))
+     finally:
+@@ -1176,6 +1245,140 @@ def delete_link(
+         conn.close()
+ 
+ 
++# ---------------------------------------------------------------------------
++# Cross-profile dependencies API
++# ---------------------------------------------------------------------------
++
++@router.post("/dependencies")
++@router.post("/deps")
++def create_dependency(payload: DepCreateBody, board: Optional[str] = Query(None)):
++    """Create a dependency edge. Jobs may belong to any profile.
++
++    Accepts either Hermes names (parent_id/child_id) or task-ask names
++    (depends_on_job_id/job_id). Validates endpoints exist and rejects cycles.
++    """
++    parent, child, kind = _resolve_dep_endpoints(payload)
++    board = _resolve_board(board)
++    conn = _conn(board=board)
++    try:
++        kanban_db.link_tasks(
++            conn,
++            parent,
++            child,
++            kind=kind,
++            strength=payload.strength,
++            created_by=payload.created_by or "dashboard",
++            note=payload.note,
++        )
++        deps = kanban_db.list_task_deps(conn, child)
++        edge = next((p for p in deps["parents"] if p["parent_id"] == parent), None)
++        return {"ok": True, "parent_id": parent, "child_id": child, "edge": edge}
++    except ValueError as e:
++        raise HTTPException(status_code=400, detail=str(e))
++    finally:
++        conn.close()
++
++
++@router.get("/dependencies")
++@router.get("/deps")
++def list_dependencies(
++    task_id: Optional[str] = Query(None, description="Filter edges incident to task"),
++    cross_profile: bool = Query(False, description="Only edges spanning profiles"),
++    board: Optional[str] = Query(None),
++):
++    """List dependency edges (+ nodes). Dispatcher/UI consume this graph."""
++    board = _resolve_board(board)
++    conn = _conn(board=board)
++    try:
++        if task_id and not cross_profile:
++            # Full task-oriented payload: parents + children + blocked-by view.
++            if kanban_db.get_task(conn, task_id) is None:
++                raise HTTPException(status_code=404, detail=f"task {task_id} not found")
++            payload = kanban_db.list_task_deps(conn, task_id)
++            payload["graph"] = kanban_db.dependency_graph(
++                conn, cross_profile=False, task_id=task_id,
++            )
++            return payload
++        return kanban_db.dependency_graph(
++            conn, cross_profile=cross_profile, task_id=task_id,
++        )
++    finally:
++        conn.close()
++
++
++@router.get("/dependencies/graph")
++@router.get("/deps/graph")
++def dependencies_graph(
++    cross_profile: bool = Query(True),
++    task_id: Optional[str] = Query(None),
++    board: Optional[str] = Query(None),
++):
++    """Graph payload for UI (default: cross-profile edges only)."""
++    board = _resolve_board(board)
++    conn = _conn(board=board)
++    try:
++        return kanban_db.dependency_graph(
++            conn, cross_profile=cross_profile, task_id=task_id,
++        )
++    finally:
++        conn.close()
++
++
++@router.get("/tasks/{task_id}/dependencies")
++@router.get("/tasks/{task_id}/deps")
++def task_dependencies(task_id: str, board: Optional[str] = Query(None)):
++    """Parents, children, and blocked-by projection for a single task."""
++    board = _resolve_board(board)
++    conn = _conn(board=board)
++    try:
++        if kanban_db.get_task(conn, task_id) is None:
++            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
++        return kanban_db.list_task_deps(conn, task_id)
++    finally:
++        conn.close()
++
++
++@router.post("/dependencies/validate")
++@router.post("/deps/validate")
++def validate_dependency(payload: DepCreateBody, board: Optional[str] = Query(None)):
++    """Dry-run validation: endpoints exist, no self-link, no cycle."""
++    parent, child, kind = _resolve_dep_endpoints(payload)
++    board = _resolve_board(board)
++    conn = _conn(board=board)
++    try:
++        errors: list[str] = []
++        if parent == child:
++            errors.append("a task cannot depend on itself")
++        missing = []
++        for tid, label in ((parent, "depends_on_job_id/parent"), (child, "job_id/child")):
++            if kanban_db.get_task(conn, tid) is None:
++                missing.append(f"unknown {label}: {tid}")
++        errors.extend(missing)
++        try:
++            kanban_db._normalize_link_kind_strength(kind, payload.strength)
++        except ValueError as e:
++            errors.append(str(e))
++        if not missing and parent != child:
++            if kanban_db._would_cycle(conn, parent, child):
++                errors.append(f"linking {parent} -> {child} would create a cycle")
++        asg = kanban_db._task_assignees(conn, parent, child) if not missing else {}
++        return {
++            "ok": not errors,
++            "parent_id": parent,
++            "child_id": child,
++            "kind": kind,
++            "cross_profile": (
++                (asg.get(parent) or "") != (asg.get(child) or "")
++                if asg else None
++            ),
++            "parent_assignee": asg.get(parent),
++            "child_assignee": asg.get(child),
++            "errors": errors,
++        }
++    finally:
++        conn.close()
++
++
+ # ---------------------------------------------------------------------------
+ # Bulk actions (multi-select on the board)
+ # ---------------------------------------------------------------------------
+diff --git a/tests/hermes_cli/test_kanban_db.py b/tests/hermes_cli/test_kanban_db.py
+index 0904a877b..b5062708a 100644
+--- a/tests/hermes_cli/test_kanban_db.py
++++ b/tests/hermes_cli/test_kanban_db.py
+@@ -4999,3 +4999,166 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
+     # Still usable after with-block exit (the leak).
+     conn.execute("SELECT 1").fetchone()
+     conn.close()  # explicit close to avoid leaking THIS test
++
++
++# ---------------------------------------------------------------------------
++# Cross-profile dependency metadata (task_links extension)
++# ---------------------------------------------------------------------------
++
++def test_task_links_migration_columns_and_views(kanban_home):
++    with kb.connect() as conn:
++        cols = {r["name"] for r in conn.execute("PRAGMA table_info(task_links)")}
++        for name in (
++            "kind", "strength", "created_at", "created_by", "note",
++            "parent_assignee", "child_assignee",
++        ):
++            assert name in cols
++        views = {
++            r["name"]
++            for r in conn.execute(
++                "SELECT name FROM sqlite_master WHERE type='view'"
++            )
++        }
++        assert "v_task_deps" in views
++        assert "task_dependencies" in views
++
++
++def test_link_tasks_stores_metadata_and_cross_profile_flag(kanban_home):
++    with kb.connect() as conn:
++        a = kb.create_task(conn, title="producer", assignee="cursor")
++        b = kb.create_task(conn, title="consumer", assignee="grok")
++        kb.link_tasks(
++            conn, a, b, kind="blocks", created_by="test", note="handoff",
++        )
++        row = conn.execute(
++            "SELECT kind, strength, created_by, note, parent_assignee, child_assignee "
++            "FROM task_links WHERE parent_id = ? AND child_id = ?",
++            (a, b),
++        ).fetchone()
++        assert row["kind"] == "blocks"
++        assert row["strength"] == "hard"
++        assert row["created_by"] == "test"
++        assert row["note"] == "handoff"
++        assert row["parent_assignee"] == "cursor"
++        assert row["child_assignee"] == "grok"
++        deps = kb.list_task_deps(conn, b)
++        assert deps["cross_profile_parent_count"] == 1
++        assert deps["parents"][0]["is_cross_profile"] == 1
++        blocked = deps["blocked_by"][0]
++        assert blocked["dependency_type"] == "blocked-by"
++        assert blocked["depends_on_job_id"] == a
++
++
++def test_soft_link_does_not_demote_or_gate_ready(kanban_home):
++    with kb.connect() as conn:
++        a = kb.create_task(conn, title="context", assignee="research")
++        b = kb.create_task(conn, title="work", assignee="grok")
++        assert kb.get_task(conn, b).status == "ready"
++        kb.link_tasks(conn, a, b, kind="related", note="context only")
++        # Soft edge must not demote ready child
++        assert kb.get_task(conn, b).status == "ready"
++        # recompute still sees child as ready-able
++        n = kb.recompute_ready(conn)
++        assert kb.get_task(conn, b).status == "ready"
++        # claim succeeds despite unfinished soft parent
++        claimed = kb.claim_task(conn, b)
++        assert claimed is not None
++        assert claimed.status == "running"
++
++
++def test_hard_link_still_gates_claim_and_recompute(kanban_home):
++    with kb.connect() as conn:
++        a = kb.create_task(conn, title="blocker", assignee="cursor")
++        b = kb.create_task(conn, title="blocked", assignee="grok")
++        kb.link_tasks(conn, a, b, kind="blocks")
++        assert kb.get_task(conn, b).status == "todo"
++        assert kb.claim_task(conn, b) is None
++        kb.complete_task(conn, a)
++        assert kb.get_task(conn, b).status == "ready"
++        assert kb.claim_task(conn, b) is not None
++
++
++def test_dependency_graph_cross_profile_filter(kanban_home):
++    with kb.connect() as conn:
++        a = kb.create_task(conn, title="a", assignee="cursor")
++        b = kb.create_task(conn, title="b", assignee="cursor")
++        c = kb.create_task(conn, title="c", assignee="grok")
++        kb.link_tasks(conn, a, b)  # same profile
++        kb.link_tasks(conn, a, c)  # cross
++        g_all = kb.dependency_graph(conn, cross_profile=False)
++        g_xp = kb.dependency_graph(conn, cross_profile=True)
++        assert len(g_all["edges"]) == 2
++        assert len(g_xp["edges"]) == 1
++        assert g_xp["edges"][0]["child_id"] == c
++
++
++def test_assign_task_refreshes_link_snapshots(kanban_home):
++    with kb.connect() as conn:
++        a = kb.create_task(conn, title="a", assignee="old")
++        b = kb.create_task(conn, title="b", assignee="keep")
++        kb.link_tasks(conn, a, b)
++        kb.assign_task(conn, a, "new-profile")
++        row = conn.execute(
++            "SELECT parent_assignee FROM task_links WHERE parent_id = ?", (a,)
++        ).fetchone()
++        assert row["parent_assignee"] == "new-profile"
++
++
++def test_legacy_db_migrates_task_links(tmp_path, monkeypatch):
++    """Boards created before dep columns get additive migration on connect."""
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    db_path = home / "kanban" / "boards" / "default" / "kanban.db"
++    db_path.parent.mkdir(parents=True, exist_ok=True)
++    raw = sqlite3.connect(db_path)
++    raw.executescript(
++        """
++        CREATE TABLE tasks (
++            id TEXT PRIMARY KEY,
++            title TEXT NOT NULL,
++            body TEXT,
++            assignee TEXT,
++            status TEXT NOT NULL,
++            priority INTEGER DEFAULT 0,
++            created_by TEXT,
++            created_at INTEGER NOT NULL,
++            started_at INTEGER,
++            completed_at INTEGER,
++            workspace_kind TEXT NOT NULL DEFAULT 'scratch',
++            workspace_path TEXT,
++            claim_lock TEXT,
++            claim_expires INTEGER
++        );
++        CREATE TABLE task_links (
++            parent_id TEXT NOT NULL,
++            child_id TEXT NOT NULL,
++            PRIMARY KEY (parent_id, child_id)
++        );
++        INSERT INTO tasks (id, title, assignee, status, created_at)
++        VALUES ('t_p', 'P', 'alpha', 'done', 100),
++               ('t_c', 'C', 'beta', 'todo', 101);
++        INSERT INTO task_links (parent_id, child_id) VALUES ('t_p', 't_c');
++        """
++    )
++    raw.commit()
++    raw.close()
++    # Clear init cache so connect re-runs migrations on this path
++    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
++    with kb.connect(db_path=db_path) as conn:
++        cols = {r["name"] for r in conn.execute("PRAGMA table_info(task_links)")}
++        assert "kind" in cols and "strength" in cols
++        row = conn.execute(
++            "SELECT kind, strength, parent_assignee, child_assignee, created_at "
++            "FROM task_links"
++        ).fetchone()
++        assert row["kind"] == "blocks"
++        assert row["strength"] == "hard"
++        assert row["parent_assignee"] == "alpha"
++        assert row["child_assignee"] == "beta"
++        assert row["created_at"] is not None
++        xp = conn.execute(
++            "SELECT is_cross_profile FROM v_task_deps"
++        ).fetchone()["is_cross_profile"]
++        assert xp == 1
+diff --git a/tests/plugins/test_kanban_dashboard_plugin.py b/tests/plugins/test_kanban_dashboard_plugin.py
+index fee0591a1..2144400ab 100644
+--- a/tests/plugins/test_kanban_dashboard_plugin.py
++++ b/tests/plugins/test_kanban_dashboard_plugin.py
+@@ -2545,3 +2545,99 @@ def test_dashboard_parent_notice_and_child_results_use_detail_links():
+     assert "t.link_counts" not in detail
+     assert "Child Results" in detail
+     assert "props.data.child_results" in detail
++
++
++# ---------------------------------------------------------------------------
++# Cross-profile dependencies API
++# ---------------------------------------------------------------------------
++
++
++def test_dependencies_create_get_validate(client):
++    a = client.post(
++        "/api/plugins/kanban/tasks",
++        json={"title": "upstream", "assignee": "cursor"},
++    ).json()["task"]
++    b = client.post(
++        "/api/plugins/kanban/tasks",
++        json={"title": "downstream", "assignee": "grok"},
++    ).json()["task"]
++
++    # validate dry-run
++    r = client.post(
++        "/api/plugins/kanban/deps/validate",
++        json={
++            "job_id": b["id"],
++            "depends_on_job_id": a["id"],
++            "dependency_type": "blocks",
++        },
++    )
++    assert r.status_code == 200
++    body = r.json()
++    assert body["ok"] is True
++    assert body["cross_profile"] is True
++
++    # create via task-ask naming
++    r = client.post(
++        "/api/plugins/kanban/dependencies",
++        json={
++            "job_id": b["id"],
++            "depends_on_job_id": a["id"],
++            "dependency_type": "blocks",
++            "note": "cross profile handoff",
++        },
++    )
++    assert r.status_code == 200
++    assert r.json()["ok"] is True
++    edge = r.json()["edge"]
++    assert edge["is_cross_profile"] == 1
++    assert edge["kind"] == "blocks"
++
++    # task-scoped GET
++    r = client.get(f"/api/plugins/kanban/tasks/{b['id']}/deps")
++    assert r.status_code == 200
++    data = r.json()
++    assert data["cross_profile_parent_count"] == 1
++    assert data["blocked_by"][0]["depends_on_job_id"] == a["id"]
++
++    # graph (cross_profile default true on /deps/graph)
++    r = client.get("/api/plugins/kanban/deps/graph")
++    assert r.status_code == 200
++    g = r.json()
++    assert any(e["child_id"] == b["id"] for e in g["edges"])
++
++
++def test_link_soft_kind_via_api(client):
++    a = client.post(
++        "/api/plugins/kanban/tasks",
++        json={"title": "info", "assignee": "a"},
++    ).json()["task"]
++    b = client.post(
++        "/api/plugins/kanban/tasks",
++        json={"title": "work", "assignee": "b"},
++    ).json()["task"]
++    r = client.post(
++        "/api/plugins/kanban/links",
++        json={"parent_id": a["id"], "child_id": b["id"], "kind": "informs"},
++    )
++    assert r.status_code == 200
++    edge = r.json()["edge"]
++    assert edge["strength"] == "soft"
++    # Child remains ready despite unfinished soft parent
++    detail = client.get(f"/api/plugins/kanban/tasks/{b['id']}").json()["task"]
++    assert detail["status"] == "ready"
++
++
++def test_deps_validate_cycle(client):
++    a = client.post("/api/plugins/kanban/tasks", json={"title": "a"}).json()["task"]
++    b = client.post("/api/plugins/kanban/tasks", json={"title": "b"}).json()["task"]
++    client.post(
++        "/api/plugins/kanban/links",
++        json={"parent_id": a["id"], "child_id": b["id"]},
++    )
++    r = client.post(
++        "/api/plugins/kanban/deps/validate",
++        json={"parent_id": b["id"], "child_id": a["id"]},
++    )
++    assert r.status_code == 200
++    assert r.json()["ok"] is False
++    assert any("cycle" in e for e in r.json()["errors"])
+diff --git a/tools/kanban_tools.py b/tools/kanban_tools.py
+index c3188a198..22d9712f4 100644
+--- a/tools/kanban_tools.py
++++ b/tools/kanban_tools.py
+@@ -1422,11 +1422,28 @@ def _handle_link(args: dict, **kw) -> str:
+     if not parent_id or not child_id:
+         return tool_error("both parent_id and child_id are required")
+     board = args.get("board")
++    kind = args.get("kind") or "blocks"
++    strength = args.get("strength")
++    note = args.get("note")
++    created_by = args.get("created_by")
+     try:
+         kb, conn = _connect(board=board)
+         try:
+-            kb.link_tasks(conn, parent_id=parent_id, child_id=child_id)
+-            return _ok(parent_id=parent_id, child_id=child_id)
++            kb.link_tasks(
++                conn,
++                parent_id=parent_id,
++                child_id=child_id,
++                kind=kind,
++                strength=strength,
++                created_by=created_by,
++                note=note,
++            )
++            return _ok(
++                parent_id=parent_id,
++                child_id=child_id,
++                kind=kind,
++                strength=strength,
++            )
+         finally:
+             conn.close()
+     except ValueError as e:
+@@ -2028,14 +2045,34 @@ KANBAN_LINK_SCHEMA = {
+     "name": "kanban_link",
+     "description": (
+         "Add a parent→child dependency edge after both tasks already "
+-        "exist. The child won't promote to 'ready' until all parents "
+-        "are 'done'. Cycles and self-links are rejected."
++        "exist. The child won't promote to 'ready' until all HARD parents "
++        "are 'done'/'archived'. Soft kinds (related/informs) are graph-only. "
++        "Either side may belong to any profile (cross-profile first-class). "
++        "Cycles and self-links are rejected."
+     ),
+     "parameters": {
+         "type": "object",
+         "properties": {
+             "parent_id": {"type": "string", "description": "Parent task id."},
+             "child_id":  {"type": "string", "description": "Child task id."},
++            "kind": {
++                "type": "string",
++                "enum": ["blocks", "sequence", "related", "informs"],
++                "description": "Dependency kind (default blocks).",
++            },
++            "strength": {
++                "type": "string",
++                "enum": ["hard", "soft"],
++                "description": "Override strength. Soft does not gate ready/claim.",
++            },
++            "note": {
++                "type": "string",
++                "description": "Optional human reason for the edge.",
++            },
++            "created_by": {
++                "type": "string",
++                "description": "Actor tag stored on the edge.",
++            },
+             "board": _board_schema_prop(),
+         },
+         "required": ["parent_id", "child_id"],
+-- 
+2.53.0
+
+
+From 2d840d6db7dea811f508411d9c16194477e9ed9e Mon Sep 17 00:00:00 2001
+From: Peter Byrnes <peterbyrnes1107@gmail.com>
+Date: Mon, 27 Jul 2026 19:01:50 -0400
+Subject: [PATCH 2/2] fix(kanban): no-op task_links deps migration when table
+ missing
+
+Partial-schema callers of _migrate_add_optional_columns (and concurrent
+migration tests) may lack task_links; skip DDLs rather than raising.
+---
+ hermes_cli/kanban_db.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hermes_cli/kanban_db.py b/hermes_cli/kanban_db.py
+index ae1117390..0c467048c 100644
+--- a/hermes_cli/kanban_db.py
++++ b/hermes_cli/kanban_db.py
+@@ -2600,7 +2600,14 @@ def _migrate_task_links_deps(conn: sqlite3.Connection) -> None:
+ 
+     Idempotent. Safe on fresh DBs (columns already present from SCHEMA_SQL)
+     and on legacy boards that only had (parent_id, child_id).
++    No-ops when task_links is absent (partial-schema concurrent-migration tests).
+     """
++    has_links = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'"
++    ).fetchone()
++    if not has_links:
++        return
++
+     for name, ddl in (
+         ("kind", "kind TEXT NOT NULL DEFAULT 'blocks'"),
+         ("strength", "strength TEXT NOT NULL DEFAULT 'hard'"),
+-- 
+2.53.0
+

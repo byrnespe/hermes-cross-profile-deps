@@ -1,0 +1,34 @@
+From 2d840d6db7dea811f508411d9c16194477e9ed9e Mon Sep 17 00:00:00 2001
+From: Peter Byrnes <peterbyrnes1107@gmail.com>
+Date: Mon, 27 Jul 2026 19:01:50 -0400
+Subject: [PATCH 2/2] fix(kanban): no-op task_links deps migration when table
+ missing
+
+Partial-schema callers of _migrate_add_optional_columns (and concurrent
+migration tests) may lack task_links; skip DDLs rather than raising.
+---
+ hermes_cli/kanban_db.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hermes_cli/kanban_db.py b/hermes_cli/kanban_db.py
+index ae1117390..0c467048c 100644
+--- a/hermes_cli/kanban_db.py
++++ b/hermes_cli/kanban_db.py
+@@ -2600,7 +2600,14 @@ def _migrate_task_links_deps(conn: sqlite3.Connection) -> None:
+ 
+     Idempotent. Safe on fresh DBs (columns already present from SCHEMA_SQL)
+     and on legacy boards that only had (parent_id, child_id).
++    No-ops when task_links is absent (partial-schema concurrent-migration tests).
+     """
++    has_links = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'"
++    ).fetchone()
++    if not has_links:
++        return
++
+     for name, ddl in (
+         ("kind", "kind TEXT NOT NULL DEFAULT 'blocks'"),
+         ("strength", "strength TEXT NOT NULL DEFAULT 'hard'"),
+-- 
+2.53.0
+
